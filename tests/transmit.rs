@@ -141,6 +141,30 @@ fn whole_send_path_reproduces_the_captured_chassis_and_gripper_frames() {
     }
 }
 
+/// Shadow beside a running vendor (no startup, no dimos target yet): each gripper joins at the vendor's own command
+/// on the bus (left held closed, right open in this capture) and sends exactly the captured bytes from its first frame.
+#[test]
+fn joining_grippers_hold_the_vendors_command() {
+    use r1_canfd::commander::{ChassisAuthority, Commanders};
+
+    let (left, right) = (constant_payload(0x051), constant_payload(0x061));
+    let mut commanders = Commanders::new(ChassisAuthority::Gatekeeper, false);
+    let mut next_gripper_ns = 0u64;
+    let mut sent = Vec::new();
+    for frame in frames() {
+        commanders.on_frame(&frame);
+        if frame.timestamp_ns >= next_gripper_ns {
+            commanders.tick_grippers(&mut sent);
+            next_gripper_ns = frame.timestamp_ns + 2_000_000;
+        }
+    }
+    let count = |id: u32| sent.iter().filter(|frame| frame.id == id).count();
+    assert!(count(0x051) > 5000 && count(0x061) > 5000, "{} {}", count(0x051), count(0x061));
+    for frame in &sent {
+        assert_eq!(&frame.data, if frame.id == 0x051 { &left } else { &right }, "0x{:03x}", frame.id);
+    }
+}
+
 /// 0x023 is HDAS's fan level from the Orin's thermal_zone0; the robot read 47.9 C during the investigation.
 #[test]
 fn fan_frame_matches_the_capture() {

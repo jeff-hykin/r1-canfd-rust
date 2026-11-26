@@ -100,6 +100,18 @@ impl InverseLut {
         t0 + ((stroke - s0) / ((s1 - s0) + INTERPOLATION_EPSILON)) * (t1 - t0)
     }
 
+    /// An opening that `opening_to_motor_rad` maps to `motor_rad`: the forward linkage, with the saturated ends (p_des
+    /// 0 and -2.8 each stand for a range of openings) read as 0 and 100.
+    pub fn motor_rad_to_opening(&self, motor_rad: f64) -> f64 {
+        if motor_rad >= 0.0 {
+            return 0.0;
+        }
+        if motor_rad <= -MOTOR_TRAVEL_RAD {
+            return MAX_OPENING;
+        }
+        stroke_at(MOTOR_ZERO_LINKAGE_RAD - motor_rad).clamp(0.0, MAX_OPENING)
+    }
+
     /// `applyGripperMapping` rgc@0x15de80: opening 0..100 -> motor p_des in [-2.8, 0] (0 = closed).
     pub fn opening_to_motor_rad(&self, opening: f64) -> f64 {
         let opening = if opening < MAX_OPENING { opening.max(0.0) } else { MAX_OPENING };

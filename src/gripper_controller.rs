@@ -193,6 +193,13 @@ impl GripperController {
         self.otg_target = [motor, 0.0, self.config.kp, self.config.kd, 0.0];
     }
 
+    /// Join a running rgc at its last command (p_des): that target, the OTG at rest on it, position mode.
+    pub fn adopt_command(&mut self, motor_position_rad: f64) {
+        self.target_opening = self.lut.motor_rad_to_opening(motor_position_rad);
+        self.otg = TrapezoidOtg { position: motor_position_rad, velocity: 0.0 };
+        self.mode = GripperMode::Position;
+    }
+
     /// The baseline a long-running rgc has converged to at this effort (0.001 blend per 2 ms pass, about 2 s): for
     /// joining a vendor that is already running, where no startup is replayed.
     pub fn settle_baseline(&mut self, raw_effort: f64) {

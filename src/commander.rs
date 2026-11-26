@@ -12,7 +12,7 @@
 
 use serde::Serialize;
 
-use crate::arm::{GripperFeedback, Side, ARM_JOINTS};
+use crate::arm::{GripperCommand, GripperFeedback, Side, ARM_JOINTS};
 use crate::chassis::{MotorStatus, Remote};
 use crate::chassis_controller::{ChassisController, ChassisStep, RC_MODE_SOFTWARE};
 use crate::decode::{decode, Decoded};
@@ -191,7 +191,7 @@ pub struct GripperCommander {
 }
 
 /// Where a gripper is in performInitialization (rgc main), counted in 2 ms ticks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GripperStartup {
     /// "[Init] Collecting baseline forces...": baseline only, nothing sent.
@@ -203,8 +203,13 @@ pub enum GripperStartup {
     Sweeping {
         ticks: u32,
     },
-    /// Joining a running vendor: the first feedback settles the baseline, then control.
-    Joining,
+    /// Joining a running vendor: nothing is sent until both its feedback and its own command for this side (0x051 /
+    /// 0x061 on the bus) are seen; then the OTG starts at rest on that command and its target is adopted (unless a
+    /// dimos target already came, `commanded`), the baseline settled, and control runs.
+    Joining {
+        vendor_motor_rad: Option<f64>,
+        commanded: bool,
+    },
     Done,
 }
 
@@ -215,7 +220,7 @@ const GATHER_TICKS: u32 = (VENDOR_BASELINE_GATHER_S / OTG_CYCLE_S) as u32;
 
 impl GripperCommander {
     /// `run_startup`: the vendor's 1 s baseline gather, then open 50 / close / 50 / open, 2 s each, once feedback
-    /// arrives. Off: join a running vendor (the first feedback settles the baseline).
+    /// arrives. Off: join a running vendor at its current command (see [`GripperStartup::Joining`]).
     pub fn new(side: Side, lut: InverseLut, run_startup: bool) -> GripperCommander {
         let side_index = if side == Side::Left { 0 } else { 1 };
         GripperCommander {
@@ -225,7 +230,7 @@ impl GripperCommander {
             startup: if run_startup {
                 GripperStartup::Gathering { ticks: 0, samples: 0 }
             } else {
-                GripperStartup::Joining
+                GripperStartup::Joining { vendor_motor_rad: None, commanded: false }
             },
         }
     }
@@ -235,6 +240,16 @@ impl GripperCommander {
     pub fn set(&mut self, opening: f64) {
         let position = self.feedback.map(|(position, _, _)| position).unwrap_or(0.0);
         self.controller.set_opening(opening, position);
+        if let GripperStartup::Joining { commanded, .. } = &mut self.startup {
+            *commanded = true;
+        }
+    }
+
+    /// The vendor's own command for this side, seen on the bus; used only while joining.
+    pub fn on_vendor_command(&mut self, command: &GripperCommand) {
+        if let GripperStartup::Joining { vendor_motor_rad, .. } = &mut self.startup {
+            *vendor_motor_rad = Some(command.motor_position_rad);
+        }
     }
 
     pub fn on_feedback(&mut self, feedback: &GripperFeedback) {
@@ -274,7 +289,13 @@ impl GripperCommander {
                     }
                 }
             }
-            GripperStartup::Joining => {
+            GripperStartup::Joining { vendor_motor_rad, commanded } => {
+                let motor_rad = vendor_motor_rad?;
+                let target = self.controller.target_opening;
+                self.controller.adopt_command(motor_rad);
+                if commanded {
+                    self.controller.target_opening = target;
+                }
                 self.controller.settle_baseline(effort);
                 self.startup = GripperStartup::Done;
             }
@@ -362,6 +383,10 @@ impl Commanders {
                 self.left_gripper.on_feedback(feedback)
             }
             Decoded::GripperFeedback(feedback) => self.right_gripper.on_feedback(feedback),
+            Decoded::GripperCommand(command) if command.side == Side::Left => {
+                self.left_gripper.on_vendor_command(command)
+            }
+            Decoded::GripperCommand(command) => self.right_gripper.on_vendor_command(command),
             Decoded::EmergencyStop(_) => self.emergency_stop.seen_frame = true,
             Decoded::Errors(report) if report.source == crate::status::ErrorSource::Chassis => {
                 self.emergency_stop.chassis_bit = report.emergency_stop();
