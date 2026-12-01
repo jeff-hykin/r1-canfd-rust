@@ -7,6 +7,7 @@
 
 use serde::Serialize;
 
+use crate::arm::GripperCommand;
 use crate::encode::GripperTarget;
 use crate::gripper_geometry::InverseLut;
 
@@ -191,6 +192,24 @@ impl GripperController {
     pub fn direct_target(&mut self, opening: f64) {
         let motor = self.lut.opening_to_motor_rad(opening.clamp(0.0, 100.0));
         self.otg_target = [motor, 0.0, self.config.kp, self.config.kd, 0.0];
+    }
+
+    /// Join a running rgc at its last command: the OTG at rest on its p_des, that p_des as the target, and the mode
+    /// its gains show (updateGripperControl rgc@0x15df20 sends kp, kd, t = POSITION (kp, kd, 0), HYBRID (kp/2, kd/2,
+    /// 0), FORCE (0, 0, tff); FORCE means rgc's `is_grasping` is set, which also freezes the baseline).
+    pub fn adopt_command(&mut self, command: &GripperCommand) {
+        let motor_position_rad = command.motor_position_rad;
+        self.target_opening = self.lut.motor_rad_to_opening(motor_position_rad);
+        self.otg = TrapezoidOtg { position: motor_position_rad, velocity: 0.0 };
+        let hybrid_kp = self.config.kp * HYBRID_GAIN_SCALE;
+        self.mode = if command.kp == 0.0 && command.kd == 0.0 && command.torque > 0.0 {
+            GripperMode::Force
+        } else if (command.kp - hybrid_kp).abs() < 1e-6 {
+            GripperMode::Hybrid
+        } else {
+            GripperMode::Position
+        };
+        self.is_grasping = self.mode == GripperMode::Force;
     }
 
     /// The baseline a long-running rgc has converged to at this effort (0.001 blend per 2 ms pass, about 2 s): for

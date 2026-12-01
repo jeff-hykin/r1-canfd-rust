@@ -12,8 +12,8 @@
 
 use serde::Serialize;
 
-use crate::arm::{GripperFeedback, Side, ARM_JOINTS};
-use crate::chassis::{MotorStatus, Remote};
+use crate::arm::{GripperCommand, GripperFeedback, Side, ARM_JOINTS};
+use crate::chassis::{ChassisCommand, MotorStatus, Remote};
 use crate::chassis_controller::{ChassisController, ChassisStep, RC_MODE_SOFTWARE};
 use crate::decode::{decode, Decoded};
 use crate::encode::{
@@ -118,23 +118,46 @@ pub enum ChassisAuthority {
     Gatekeeper,
 }
 
+/// Where the chassis loop starts its steer memory from; nothing is sent until it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChassisStartup {
+    /// Joining a running chassis_control_node: wait for its own 0x031 and continue from it (steer memory and low-pass
+    /// state), as if ours had run all along.
+    Joining,
+    /// No vendor running: seed the steer memory from the first 0x030 steer feedback.
+    WaitingForFeedback,
+    Done,
+}
+
 /// Chassis command path: chassis_control_node's loop, then chassis_encode_impl; also wheel odometry from 0x030.
 #[derive(Clone, Debug, Serialize)]
 pub struct ChassisCommander {
     pub controller: ChassisController,
     pub authority: ChassisAuthority,
+    pub startup: ChassisStartup,
     #[serde(skip)]
     pub odometry: WheelOdometry,
 }
 
 impl ChassisCommander {
-    pub fn new(authority: ChassisAuthority) -> ChassisCommander {
+    /// `join_vendor`: continue from a running vendor's 0x031 (see [`ChassisStartup`]); otherwise start from feedback.
+    pub fn new(authority: ChassisAuthority, join_vendor: bool) -> ChassisCommander {
         let mut controller = ChassisController::default();
         if authority == ChassisAuthority::Gatekeeper {
             controller.rc_has_control = false;
             controller.on_acceleration_limit(crate::chassis_controller::ACCELERATION_CAPS);
         }
-        ChassisCommander { controller, authority, odometry: WheelOdometry::new() }
+        let startup = if join_vendor { ChassisStartup::Joining } else { ChassisStartup::WaitingForFeedback };
+        ChassisCommander { controller, authority, startup, odometry: WheelOdometry::new() }
+    }
+
+    /// The vendor's own 0x031 seen on the bus; used only while joining.
+    pub fn on_vendor_command(&mut self, command: &ChassisCommand) {
+        if self.startup == ChassisStartup::Joining {
+            self.controller.adopt_command(command.steer_angle_rad, command.wheel_speed_m_s);
+            self.startup = ChassisStartup::Done;
+        }
     }
 
     /// `/motion_target/target_speed_chassis`.
@@ -149,6 +172,10 @@ impl ChassisCommander {
 
     pub fn on_motor_status(&mut self, timestamp_ns: u64, status: &MotorStatus) {
         let speeds = status.wheel_speed_m_s;
+        if self.startup == ChassisStartup::WaitingForFeedback {
+            self.controller.seed_steer_memory(status.steer_angle_rad);
+            self.startup = ChassisStartup::Done;
+        }
         self.controller.on_feedback(status.steer_angle_rad, speeds);
         self.odometry.on_motor_status(timestamp_ns, status);
     }
@@ -165,14 +192,18 @@ impl ChassisCommander {
         }
     }
 
-    /// One 20 ms loop: the 0x031 frame to send and the FK twist chassis_control_node would publish.
-    pub fn tick(&mut self) -> (OutgoingFrame, ChassisStep) {
+    /// One 20 ms loop: the 0x031 frame to send and the FK twist chassis_control_node would publish; `None` until the
+    /// steer memory has its start (see [`ChassisStartup`]).
+    pub fn tick(&mut self) -> Option<(OutgoingFrame, ChassisStep)> {
+        if self.startup != ChassisStartup::Done {
+            return None;
+        }
         if self.authority == ChassisAuthority::Gatekeeper {
             self.controller.on_remote(RC_MODE_SOFTWARE, 0.0, 0.0, 0.0);
             self.controller.on_brake(self.controller.brake);
         }
         let step = self.controller.step();
-        (crate::encode::encode_chassis(&step.target), step)
+        Some((crate::encode::encode_chassis(&step.target), step))
     }
 
     pub fn pose(&self) -> Pose2d {
@@ -191,7 +222,7 @@ pub struct GripperCommander {
 }
 
 /// Where a gripper is in performInitialization (rgc main), counted in 2 ms ticks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GripperStartup {
     /// "[Init] Collecting baseline forces...": baseline only, nothing sent.
@@ -203,8 +234,13 @@ pub enum GripperStartup {
     Sweeping {
         ticks: u32,
     },
-    /// Joining a running vendor: the first feedback settles the baseline, then control.
-    Joining,
+    /// Joining a running vendor: nothing is sent until both its feedback and its own command for this side (0x051 /
+    /// 0x061 on the bus) are seen; then the OTG starts at rest on that command, its mode is read from its gains and
+    /// its target adopted (unless a dimos target already came, `commanded`), the baseline settled, and control runs.
+    Joining {
+        vendor_command: Option<GripperCommand>,
+        commanded: bool,
+    },
     Done,
 }
 
@@ -215,7 +251,7 @@ const GATHER_TICKS: u32 = (VENDOR_BASELINE_GATHER_S / OTG_CYCLE_S) as u32;
 
 impl GripperCommander {
     /// `run_startup`: the vendor's 1 s baseline gather, then open 50 / close / 50 / open, 2 s each, once feedback
-    /// arrives. Off: join a running vendor (the first feedback settles the baseline).
+    /// arrives. Off: join a running vendor at its current command (see [`GripperStartup::Joining`]).
     pub fn new(side: Side, lut: InverseLut, run_startup: bool) -> GripperCommander {
         let side_index = if side == Side::Left { 0 } else { 1 };
         GripperCommander {
@@ -225,7 +261,7 @@ impl GripperCommander {
             startup: if run_startup {
                 GripperStartup::Gathering { ticks: 0, samples: 0 }
             } else {
-                GripperStartup::Joining
+                GripperStartup::Joining { vendor_command: None, commanded: false }
             },
         }
     }
@@ -235,6 +271,16 @@ impl GripperCommander {
     pub fn set(&mut self, opening: f64) {
         let position = self.feedback.map(|(position, _, _)| position).unwrap_or(0.0);
         self.controller.set_opening(opening, position);
+        if let GripperStartup::Joining { commanded, .. } = &mut self.startup {
+            *commanded = true;
+        }
+    }
+
+    /// The vendor's own command for this side, seen on the bus; used only while joining.
+    pub fn on_vendor_command(&mut self, command: &GripperCommand) {
+        if let GripperStartup::Joining { vendor_command, .. } = &mut self.startup {
+            *vendor_command = Some(*command);
+        }
     }
 
     pub fn on_feedback(&mut self, feedback: &GripperFeedback) {
@@ -274,7 +320,13 @@ impl GripperCommander {
                     }
                 }
             }
-            GripperStartup::Joining => {
+            GripperStartup::Joining { vendor_command, commanded } => {
+                let command = vendor_command?;
+                let target = self.controller.target_opening;
+                self.controller.adopt_command(&command);
+                if commanded {
+                    self.controller.target_opening = target;
+                }
                 self.controller.settle_baseline(effort);
                 self.startup = GripperStartup::Done;
             }
@@ -338,15 +390,16 @@ pub struct Commanders {
 }
 
 impl Commanders {
-    pub fn new(authority: ChassisAuthority, run_gripper_startup: bool) -> Commanders {
+    /// `run_startup` false joins a running vendor: grippers and chassis continue from its own 0x051 / 0x061 / 0x031.
+    pub fn new(authority: ChassisAuthority, run_startup: bool) -> Commanders {
         let lut = InverseLut::vendor();
         Commanders {
             left_arm: ArmCommander::new(Side::Left),
             right_arm: ArmCommander::new(Side::Right),
             torso: TorsoCommander::default(),
-            chassis: ChassisCommander::new(authority),
-            left_gripper: GripperCommander::new(Side::Left, lut.clone(), run_gripper_startup),
-            right_gripper: GripperCommander::new(Side::Right, lut, run_gripper_startup),
+            chassis: ChassisCommander::new(authority, !run_startup),
+            left_gripper: GripperCommander::new(Side::Left, lut.clone(), run_startup),
+            right_gripper: GripperCommander::new(Side::Right, lut, run_startup),
             fan: FanCommander,
             emergency_stop: EmergencyStopState::default(),
         }
@@ -358,10 +411,15 @@ impl Commanders {
         match &decoded {
             Decoded::MotorStatus(status) => self.chassis.on_motor_status(frame.timestamp_ns, status),
             Decoded::Remote(remote) => self.chassis.on_remote(remote),
+            Decoded::ChassisCommand(command) => self.chassis.on_vendor_command(command),
             Decoded::GripperFeedback(feedback) if feedback.side == Side::Left => {
                 self.left_gripper.on_feedback(feedback)
             }
             Decoded::GripperFeedback(feedback) => self.right_gripper.on_feedback(feedback),
+            Decoded::GripperCommand(command) if command.side == Side::Left => {
+                self.left_gripper.on_vendor_command(command)
+            }
+            Decoded::GripperCommand(command) => self.right_gripper.on_vendor_command(command),
             Decoded::EmergencyStop(_) => self.emergency_stop.seen_frame = true,
             Decoded::Errors(report) if report.source == crate::status::ErrorSource::Chassis => {
                 self.emergency_stop.chassis_bit = report.emergency_stop();
@@ -380,11 +438,11 @@ impl Commanders {
         }
     }
 
-    /// The chassis 20 ms pass into `sink`.
-    pub fn tick_chassis(&mut self, sink: &mut impl FrameSink) -> ChassisStep {
-        let (frame, step) = self.chassis.tick();
+    /// The chassis 20 ms pass into `sink`; `None` (nothing sent) until the chassis has its start.
+    pub fn tick_chassis(&mut self, sink: &mut impl FrameSink) -> Option<ChassisStep> {
+        let (frame, step) = self.chassis.tick()?;
         sink.push(frame);
-        step
+        Some(step)
     }
 }
 

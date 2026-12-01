@@ -141,6 +141,102 @@ fn whole_send_path_reproduces_the_captured_chassis_and_gripper_frames() {
     }
 }
 
+/// Shadow beside a running vendor (no startup, no dimos target yet): each gripper joins at the vendor's own command
+/// on the bus (left held closed, right open in this capture) and sends exactly the captured bytes from its first frame.
+#[test]
+fn joining_grippers_hold_the_vendors_command() {
+    use r1_canfd::commander::{ChassisAuthority, Commanders};
+
+    let (left, right) = (constant_payload(0x051), constant_payload(0x061));
+    let mut commanders = Commanders::new(ChassisAuthority::Gatekeeper, false);
+    let mut next_gripper_ns = 0u64;
+    let mut sent = Vec::new();
+    for frame in frames() {
+        commanders.on_frame(&frame);
+        if frame.timestamp_ns >= next_gripper_ns {
+            commanders.tick_grippers(&mut sent);
+            next_gripper_ns = frame.timestamp_ns + 2_000_000;
+        }
+    }
+    let count = |id: u32| sent.iter().filter(|frame| frame.id == id).count();
+    assert!(count(0x051) > 5000 && count(0x061) > 5000, "{} {}", count(0x051), count(0x061));
+    for frame in &sent {
+        assert_eq!(&frame.data, if frame.id == 0x051 { &left } else { &right }, "0x{:03x}", frame.id);
+    }
+}
+
+/// 1 s of the 2026-11-26 shadow run's can0 (0x030 / 0x031 / 0x051 / 0x058 / 0x061 / 0x068), robot
+/// `~/.dimos/rust_stack/runs/20261126-174331_shadow/can0.log`: parked with the wheels near +-pi (0x030 steer 3.117,
+/// -3.119, 3.096) and HDAS's 0x031 holding +-pi; the right gripper closed in FORCE mode (0x061 kp = kd = 0, t 2.0).
+const SHADOW: &str = include_str!("fixtures/shadow_can0_1s_20261126T174331.log");
+
+fn shadow_frames() -> Vec<Frame> {
+    candump::parse_str(SHADOW).unwrap().into_iter().map(|line| line.frame).collect()
+}
+
+fn shadow_constant_payload(id: u32) -> Vec<u8> {
+    let seen: std::collections::BTreeSet<_> =
+        shadow_frames().into_iter().filter(|frame| frame.id == id).map(|frame| frame.data).collect();
+    assert_eq!(seen.len(), 1, "0x{id:03x} is not constant: {seen:?}");
+    seen.into_iter().next().unwrap()
+}
+
+/// Replay the shadow window through every commander, chassis every 20 ms and grippers every 2 ms on its own clock.
+fn replay_shadow(run_startup: bool) -> Vec<r1_canfd::encode::OutgoingFrame> {
+    use r1_canfd::commander::{ChassisAuthority, Commanders};
+
+    let mut commanders = Commanders::new(ChassisAuthority::Gatekeeper, run_startup);
+    let (mut next_chassis_ns, mut next_gripper_ns) = (0u64, 0u64);
+    let mut sent = Vec::new();
+    for frame in shadow_frames() {
+        commanders.on_frame(&frame);
+        if frame.timestamp_ns >= next_gripper_ns {
+            commanders.tick_grippers(&mut sent);
+            next_gripper_ns = frame.timestamp_ns + 2_000_000;
+        }
+        if frame.timestamp_ns >= next_chassis_ns {
+            commanders.tick_chassis(&mut sent);
+            next_chassis_ns = frame.timestamp_ns + 20_000_000;
+        }
+    }
+    sent
+}
+
+/// Joining HDAS's chassis_control_node parked at +-pi: ours continues from its 0x031 (the IK's steer memory) and
+/// sends its exact bytes, 0C45 F3BB 0C45 in the angle fields, instead of steering to 0.
+#[test]
+fn joining_chassis_holds_the_vendors_parked_steer() {
+    let vendor = shadow_constant_payload(0x031);
+    assert_eq!(&vendor[6..12], &[0x0C, 0x45, 0xF3, 0xBB, 0x0C, 0x45]);
+    let sent: Vec<_> = replay_shadow(false).into_iter().filter(|frame| frame.id == 0x031).collect();
+    assert!(sent.len() >= 48, "{}", sent.len());
+    assert!(sent.iter().all(|frame| frame.data == vendor));
+}
+
+/// With no vendor to join, the steer memory starts at the first 0x030: the parked wheels near +-pi give the same
+/// bytes as the vendor that had been running.
+#[test]
+fn cold_chassis_seeds_its_steer_from_feedback() {
+    let vendor = shadow_constant_payload(0x031);
+    let sent: Vec<_> = replay_shadow(true).into_iter().filter(|frame| frame.id == 0x031).collect();
+    assert!(sent.len() >= 48, "{}", sent.len());
+    assert!(sent.iter().all(|frame| frame.data == vendor));
+}
+
+/// Joining with the right gripper in FORCE mode (closed on its grasp) and the left in POSITION: each side keeps the
+/// vendor's own mode and bytes from its first frame.
+#[test]
+fn joining_grippers_keep_the_vendors_mode() {
+    let (left, right) = (shadow_constant_payload(0x051), shadow_constant_payload(0x061));
+    assert_eq!(right, [0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0xB0]);
+    let sent = replay_shadow(false);
+    let count = |id: u32| sent.iter().filter(|frame| frame.id == id).count();
+    assert!(count(0x051) > 400 && count(0x061) > 400, "{} {}", count(0x051), count(0x061));
+    for frame in sent.iter().filter(|frame| frame.id != 0x031) {
+        assert_eq!(&frame.data, if frame.id == 0x051 { &left } else { &right }, "0x{:03x}", frame.id);
+    }
+}
+
 /// 0x023 is HDAS's fan level from the Orin's thermal_zone0; the robot read 47.9 C during the investigation.
 #[test]
 fn fan_frame_matches_the_capture() {

@@ -183,7 +183,7 @@ impl GripperFeedback {
 }
 
 /// 0x051 / 0x061 gripper command as observed (HDAS, about 415 Hz), 10 bytes of big-endian i16s.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct GripperCommand {
     pub side: Side,
     pub motor_position_rad: f64,

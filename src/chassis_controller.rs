@@ -190,6 +190,20 @@ impl ChassisController {
         self.wheel_speed_feedback_m_s = wheel_speed_m_s;
     }
 
+    /// Start from a running ccn's state as its last 0x031 shows it: the IK's steer memory (`last_angle_ref_fl/rl/rr`,
+    /// .bss ccn@0x1d33e8/0x1d33e0/0x1d33d8, zero at process start and written only by vector_control at
+    /// ccn@0x12a5e8/0x12a5f0/0x12a5f4) is its p_des, and the low-pass state is its v_des.
+    pub fn adopt_command(&mut self, steer_angle_rad: [f64; 3], wheel_speed_m_s: [f64; 3]) {
+        self.ik.last_angle_ref_rad = steer_angle_rad;
+        self.filtered_speed = wheel_speed_m_s;
+    }
+
+    /// Seed the IK's steer memory from the measured steer angles (not the vendor's: a fresh ccn starts it at 0, so a
+    /// parked robot whose wheels sit near +-pi would be steered to 0).
+    pub fn seed_steer_memory(&mut self, steer_rad: [f64; 3]) {
+        self.ik.last_angle_ref_rad = steer_rad;
+    }
+
     /// One iteration of the 20 ms loop in main ccn@0x124df0, in the vendor's order.
     pub fn step(&mut self) -> ChassisStep {
         let target = self.target;
@@ -268,6 +282,25 @@ mod tests {
             let step = controller.step();
             assert_eq!(encode_chassis(&step.target).data, [0u8; 20]);
         }
+    }
+
+    #[test]
+    #[allow(clippy::approx_constant)] // 3.141 is the shadow run's decoded 0x0C45, not pi
+    fn zero_twist_holds_a_steer_memory_past_a_quarter_turn() {
+        // map_angle W1: atan2(0, 0) = 0 is flipped by pi toward a memory more than pi/2 away, so +-pi is held
+        let mut controller = ChassisController::default();
+        controller.on_remote(RC_MODE_SOFTWARE, 1024.0, 1024.0, 1024.0);
+        controller.adopt_command([3.141, -3.141, 3.141], [0.0; 3]);
+        for _ in 0..3 {
+            controller.on_brake(false);
+            controller.on_feedback([3.117, -3.119, 3.096], [0.0; 3]);
+            let data = encode_chassis(&controller.step().target).data;
+            assert_eq!(&data[..12], &[0, 0, 0, 0, 0, 0, 0x0C, 0x45, 0xF3, 0xBB, 0x0C, 0x45]);
+        }
+        let mut seeded = ChassisController::default();
+        seeded.seed_steer_memory([3.117, -3.119, 3.096]);
+        let pi = std::f32::consts::PI;
+        assert_eq!(seeded.step().target.steer_angle_rad, [pi, -pi, pi]);
     }
 
     #[test]
